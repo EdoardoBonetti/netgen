@@ -100,6 +100,13 @@ namespace netgen
     K.SetSize(steps);
   }
 
+  // fresh stepper of the same type (types 0..3 have steps = type+1)
+  RKStepper :: RKStepper(const RKStepper & other)
+    : RKStepper(other.steps-1)
+  {
+    tolerance = other.tolerance;
+  }
+
   void RKStepper :: StartNextValCalc(const Point<3> & astartval, const double astartt, const double ah, const bool aadaptive)
   {
     //cout << "Starting RK-Step with h=" << ah << endl;
@@ -215,6 +222,9 @@ namespace netgen
 
     const int nstart = potential_startpoints.Size();
     double crit = 1.0;
+
+    // build the search tree before the parallel loop (its lazy build is not thread-safe)
+    const_cast<Mesh&>(mesh).BuildElementSearchTree(mesh.GetDimension());
 
     if(randomized)
       {
@@ -361,7 +371,7 @@ namespace netgen
   {
     Vec<3> v = 0.0;
     double startlami[3] = {0.0, 0.0, 0.0};
-    
+
     points.SetSize(0);
     vals.SetSize(0);
     drawelems.SetSize(0);
