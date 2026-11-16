@@ -131,6 +131,17 @@ namespace netgen
       newgi = gi1;
 
       double t0 = g1.dist + secpoint * (g2.dist - g1.dist);
+
+      // Deep bisection: once the segment is of the size of the rounding
+      // noise of the curve evaluation, re-evaluating the midpoint on the
+      // curve (noise ~ 1e-16 in absolute terms) makes neighbouring midpoints
+      // coincide and produces degenerate elements. The sag of a segment this
+      // small is far below resolution, so keep the linear midpoint.
+      if (Dist (p1, p2) < 1e4 * std::numeric_limits<double>::epsilon() * max (1.0, GetLength()))
+        {
+          newgi.dist = t0;
+          return;
+        }
       double tmin = min (g1.dist, g2.dist), tmax = max (g1.dist, g2.dist);
       double tol = 1e-8 * (tmax - tmin);
       double t = t0;
