@@ -4241,8 +4241,12 @@ namespace netgen
     // number new points which will be periodically or layer identified consecutively,
     // so a consistently periodic mesh stays consistent: new points share a class
     // iff the classes of their parents agree, parents are created first
-    if (mesh.GetCommunicator().Size() == 1 && first_newp < mesh.Points().Range().Next())
+    // (without identifications every point is its own class and the order below is the identity: skip it, it costs
+    // a map entry per new point and a pass over all elements)
+    if (mesh.GetCommunicator().Size() == 1 && first_newp < mesh.Points().Range().Next() &&
+        mesh.GetIdentifications().GetMaxNr() > 0)
       {
+        static Timer t_renumber("Bisect: number identified points"); RegionTimer reg_renumber(t_renumber);
         Array<PointIndices<2>, PointIndex> parents(mesh.GetNP());
         for (auto [edge, newpi] : cutedges)
           parents[newpi] = edge;
