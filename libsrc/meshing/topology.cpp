@@ -1,4 +1,5 @@
 #include <mystdlib.h>
+#include <algorithm>
 #include "meshing.hpp"
 
 namespace netgen
@@ -456,6 +457,466 @@ namespace netgen
   }
   
   
+  size_t MeshTopology :: num_local_updates = 0;
+  size_t MeshTopology :: num_full_updates = 0;
+
+  bool MeshTopology :: LocalUpdatePossible () const
+  {
+    if (!buildvertex2element || build_parent_edges || build_parent_faces) return false;
+    if (mesh->GetCommunicator().Size() > 1) return false;
+    if (timestamp <= mesh->GetTimeStamp()) return false;     // not up to date with the mesh
+    if (!MatchesElements()) return false;
+    size_t np = mesh->GetNP();
+    if (vert2element.Size() != np || vert2surfelement.Size() != np ||
+        vert2segment.Size() != np || vert2pointelement.Size() != np)
+      return false;
+    if (buildedges && edges.Width() < 6) return false;
+    if (buildfaces && faces.Width() < 4) return false;
+    return true;
+  }
+
+  void MeshTopology :: BuildMaxVertTables ()
+  {
+    static Timer t("Topology::BuildMaxVertTables"); RegionTimer reg(t);
+    size_t np = mesh->GetNP();
+    maxvert2edge = ngcore::CreateTable<EdgeKey, PointIndex>
+      (edge2vert.Range(), [&](auto & table, EdgeIndex e)
+       { table.Add (edge2vert[e][1], EdgeKey{ edge2vert[e][0], e }); }, np);
+    maxvert2face = ngcore::CreateTable<FaceKey, PointIndex>
+      (face2vert.Range(), [&](auto & table, FaceIndex f)
+       {
+         auto & fv = face2vert[f];
+         if (!fv[3].IsValid())       // triangles only: the local update looks up nothing else
+           table.Add (fv[2], FaceKey{ fv[0], fv[1], f });
+       }, np);
+    maxvert_tables_valid = true;
+  }
+
+  /*
+    The local update after a bisection. The full update keeps the numbers of all old edges and faces and appends the
+    new ones sorted by their vertices; the rows of the vertex tables are sorted by element number. This does the same,
+    touching only the changed and new elements: the result equals the full update.
+  */
+  bool MeshTopology :: UpdateLocal ()
+  {
+    static Timer t("Topology::UpdateLocal"); RegionTimer reg(t);
+    static Timer t_tables("Topology::UpdateLocal vertex tables");
+    static Timer t_edges("Topology::UpdateLocal edges");
+    static Timer t_faces("Topology::UpdateLocal faces");
+    auto & lc = pending;
+    const Mesh & m = *mesh;
+    size_t ne = m.GetNE(), nse = m.GetNSE(), nseg = m.GetNSeg(), np = m.GetNP();
+
+    // the tables must describe the old mesh, and everything changed must be tets, trigs and segments
+    if (!buildvertex2element || build_parent_edges || build_parent_faces) return false;
+    if (vert2element.Size() != lc.np_old || vert2surfelement.Size() != lc.np_old ||
+        vert2segment.Size() != lc.np_old || vert2pointelement.Size() != lc.np_old)
+      return false;
+    if (buildedges && (edges.Size() != lc.ne_old || surfedges.Size() != lc.nse_old || segedges.Size() != lc.nseg_old))
+      return false;
+    if (buildfaces && (faces.Size() != lc.ne_old || surffaces.Size() != lc.nse_old))
+      return false;
+    if (ne < lc.ne_old || nse < lc.nse_old || nseg < lc.nseg_old || np < lc.np_old) return false;
+    for (auto ei : lc.vol) if (m[ei].GetType() != TET) return false;
+    for (size_t i = lc.ne_old; i < ne; i++) if (m[ElementIndex::FromNr0(i)].GetType() != TET) return false;
+    for (auto sei : lc.surf) if (m[sei].GetType() != TRIG) return false;
+    for (size_t i = lc.nse_old; i < nse; i++) if (m[SurfaceElementIndex::FromNr0(i)].GetType() != TRIG) return false;
+
+    T_Range<ElementIndex> newvol(ElementIndex::FromNr0(lc.ne_old), ElementIndex::FromNr0(ne));
+    T_Range<SurfaceElementIndex> newsurf(SurfaceElementIndex::FromNr0(lc.nse_old), SurfaceElementIndex::FromNr0(nse));
+    T_Range<SegmentIndex> newseg(SegmentIndex::FromNr0(lc.nseg_old), SegmentIndex::FromNr0(nseg));
+
+    // ********** vertex to element tables (rows sorted by element number)
+    t_tables.Start();
+    vert2element.SetMinSize (np);
+    vert2surfelement.SetMinSize (np);
+    vert2segment.SetMinSize (np);
+    vert2pointelement.SetMinSize (np);
+    auto contains = [](auto & arr, PointIndex p) { for (auto q : arr) if (q == p) return true; return false; };
+    for (size_t k = 0; k < lc.vol.Size(); k++)
+      {
+        ElementIndex ei = lc.vol[k];
+        auto & old = lc.vol_old[k];
+        std::array<PointIndex,4> nw;
+        for (int j = 0; j < 4; j++) nw[j] = m[ei][j];
+        for (auto p : old) if (!contains(nw, p)) vert2element.Remove (p, ei);
+        for (auto p : nw) if (!contains(old, p)) vert2element.AddSorted (p, ei);
+      }
+    for (ElementIndex ei : newvol)
+      for (int j = 0; j < 4; j++)
+        vert2element.AddSorted (m[ei][j], ei);
+    for (size_t k = 0; k < lc.surf.Size(); k++)
+      {
+        SurfaceElementIndex sei = lc.surf[k];
+        auto & old = lc.surf_old[k];
+        std::array<PointIndex,3> nw;
+        for (int j = 0; j < 3; j++) nw[j] = m[sei][j];
+        for (auto p : old) if (!contains(nw, p)) vert2surfelement.Remove (p, sei);
+        for (auto p : nw) if (!contains(old, p)) vert2surfelement.AddSorted (p, sei);
+      }
+    for (SurfaceElementIndex sei : newsurf)
+      for (int j = 0; j < 3; j++)
+        vert2surfelement.AddSorted (m[sei][j], sei);
+    for (size_t k = 0; k < lc.seg.Size(); k++)
+      {
+        SegmentIndex si = lc.seg[k];
+        auto & old = lc.seg_old[k];
+        std::array<PointIndex,2> nw { m[si][0], m[si][1] };
+        for (auto p : old) if (!contains(nw, p)) vert2segment.Remove (p, si);
+        for (auto p : nw) if (!contains(old, p)) vert2segment.AddSorted (p, si);
+      }
+    for (SegmentIndex si : newseg)
+      for (int j = 0; j < 2; j++)
+        vert2segment.AddSorted (m[si][j], si);
+    t_tables.Stop();
+
+    if ((buildedges || buildfaces) && !maxvert_tables_valid)
+      BuildMaxVertTables();
+    maxvert2edge.SetMinSize (np);
+    maxvert2face.SetMinSize (np);
+
+    // ********** edges
+    if (buildedges)
+      {
+        RegionTimer reg(t_edges);
+        auto find_edge = [&](PointIndex a, PointIndex b)   // a < b
+          {
+            for (auto & k : maxvert2edge[b])
+              if (k.v0 == a) return k.e;
+            return EdgeIndex(EdgeIndex::INVALID);
+          };
+
+        // the old edge numbers of changed segments, before they are overwritten
+        Array<EdgeIndex> oldsegedges(lc.seg.Size());
+        for (size_t k = 0; k < lc.seg.Size(); k++)
+          oldsegedges[k] = segedges[lc.seg[k]];
+
+        // the changed and new elements, with their edges looked up once (in parallel: the old tables are read only)
+        Array<ElementIndex> vols;
+        vols.Append (lc.vol);
+        for (auto ei : newvol) vols.Append (ei);
+        Array<SurfaceElementIndex> surfs;
+        surfs.Append (lc.surf);
+        for (auto sei : newsurf) surfs.Append (sei);
+        auto tetedges = GetEdges (TET);
+        auto trigedges = GetEdges (TRIG);
+        Array<EdgeIndex> voledges(6*vols.Size()), surfedges_loc(3*surfs.Size());
+        Array<PointIndices<2>> volkeys(6*vols.Size()), surfkeys(3*surfs.Size());
+        auto lookup = [&](PointIndex a, PointIndex b, PointIndices<2> & key, EdgeIndex & e)
+          {
+            if (a > b) std::swap (a, b);
+            key = PointIndices<2>(a, b);
+            e = find_edge (a, b);
+          };
+        ParallelForRange (vols.Size(), [&](auto r)
+          {
+            for (auto i : r)
+              {
+                auto el = m[vols[i]];
+                for (int k = 0; k < 6; k++)
+                  lookup (el[tetedges[k][0]], el[tetedges[k][1]], volkeys[6*i+k], voledges[6*i+k]);
+              }
+          });
+        ParallelForRange (surfs.Size(), [&](auto r)
+          {
+            for (auto i : r)
+              {
+                auto el = m[surfs[i]];
+                for (int k = 0; k < 3; k++)
+                  lookup (el[trigedges[k][0]], el[trigedges[k][1]], surfkeys[3*i+k], surfedges_loc[3*i+k]);
+              }
+          });
+
+        // collect the new edges
+        Array<PointIndices<2>> newedges;
+        ngcore::ClosedHashTable<PointIndices<2>, int> newht(16 + 4*(vols.Size()+surfs.Size()));
+        auto addnew = [&](PointIndices<2> key)
+          {
+            size_t pos;
+            if (newht.PositionCreate (key, pos))
+              {
+                newht.SetData (pos, key, int(newedges.Size()));
+                newedges.Append (key);
+              }
+          };
+        auto check = [&](PointIndex a, PointIndex b)
+          {
+            if (a > b) std::swap (a, b);
+            if (!find_edge (a, b).IsValid()) addnew (PointIndices<2>(a, b));
+          };
+        for (size_t i = 0; i < voledges.Size(); i++)
+          if (!voledges[i].IsValid()) addnew (volkeys[i]);
+        for (size_t i = 0; i < surfedges_loc.Size(); i++)
+          if (!surfedges_loc[i].IsValid()) addnew (surfkeys[i]);
+        for (auto si : lc.seg) check (m[si][0], m[si][1]);
+        for (auto si : newseg) check (m[si][0], m[si][1]);
+        // the edges between the parents of new points, as the full update ensures them: an edge cut in a later
+        // round of the same bisection may belong to no element before or after it
+        for (size_t i = lc.np_old; i < np && i < m.mlbetweennodes.Size(); i++)
+          {
+            auto pa = m.mlbetweennodes[PointIndex::FromNr0(i)];
+            if (pa[0].IsValid() && pa[1].IsValid())
+              check (pa[0], pa[1]);
+          }
+
+        // numbered after the old ones, sorted by vertices (as the full update does)
+        struct SortEdge { int v0, v1, i; };
+        std::vector<SortEdge> sorted(newedges.Size());
+        for (size_t i = 0; i < newedges.Size(); i++)
+          sorted[i] = { newedges[i][0].Nr0(), newedges[i][1].Nr0(), int(i) };
+        std::sort (sorted.begin(), sorted.end(), [](const SortEdge & a, const SortEdge & b)
+                   { return a.v0 < b.v0 || (a.v0 == b.v0 && a.v1 < b.v1); });
+        Array<int> rank(newedges.Size());
+        size_t ned_old = edge2vert.Size();
+        edge2vert.SetSize (ned_old + newedges.Size());
+        edge2segment.SetSize (ned_old + newedges.Size());
+        for (size_t i = 0; i < sorted.size(); i++)
+          {
+            rank[sorted[i].i] = i;
+            auto & key = newedges[sorted[i].i];
+            EdgeIndex e = EdgeIndex::FromNr0(ned_old+i);
+            edge2vert[e] = { key[0], key[1] };
+            edge2segment[e] = SegmentIndex::INVALID;
+            maxvert2edge.Add (key[1], EdgeKey{ key[0], e });
+          }
+        auto number = [&](EdgeIndex e, PointIndices<2> key)
+          {
+            return e.IsValid() ? e : EdgeIndex::FromNr0(ned_old + rank[newht.Get(key)]);
+          };
+
+        // element edge numbers
+        edges.SetSize (ne);
+        surfedges.SetSize (nse);
+        segedges.SetSize (nseg);
+        ParallelForRange (vols.Size(), [&](auto r)
+          {
+            for (auto i : r)
+              {
+                auto row = edges[vols[i]];
+                for (size_t k = 0; k < row.Size(); k++)
+                  row[k] = EdgeIndex::INVALID;
+                for (int k = 0; k < 6; k++)
+                  row[k] = number (voledges[6*i+k], volkeys[6*i+k]);
+              }
+          });
+        ParallelForRange (surfs.Size(), [&](auto r)
+          {
+            for (auto i : r)
+              {
+                auto row = surfedges[surfs[i]];
+                for (size_t k = 0; k < row.Size(); k++)
+                  row[k] = EdgeIndex::INVALID;
+                for (int k = 0; k < 3; k++)
+                  row[k] = number (surfedges_loc[3*i+k], surfkeys[3*i+k]);
+              }
+          });
+
+        // segment edges and edge2segment: the last segment of an edge wins, as in the full update
+        auto segedge = [&](SegmentIndex si)
+          {
+            PointIndex a = m[si][0], b = m[si][1];
+            if (a > b) std::swap (a, b);
+            return find_edge (a, b);
+          };
+        for (size_t k = 0; k < lc.seg.Size(); k++)
+          {
+            EdgeIndex eo = oldsegedges[k];
+            if (eo.IsValid() && edge2segment[eo] == lc.seg[k])
+              {
+                edge2segment[eo] = SegmentIndex::INVALID;
+                for (SegmentIndex sj : vert2segment[edge2vert[eo][0]])
+                  if (segedge(sj) == eo && (!edge2segment[eo].IsValid() || sj > edge2segment[eo]))
+                    edge2segment[eo] = sj;
+              }
+          }
+        auto setseg = [&](SegmentIndex si)
+          {
+            EdgeIndex e = segedge (si);
+            segedges[si] = e;
+            if (!edge2segment[e].IsValid() || si > edge2segment[e])
+              edge2segment[e] = si;
+          };
+        for (auto si : lc.seg) setseg (si);
+        for (auto si : newseg) setseg (si);
+      }
+
+    // ********** faces
+    if (buildfaces)
+      {
+        RegionTimer reg(t_faces);
+        auto find_face = [&](PointIndex a, PointIndex b, PointIndex c)   // a < b < c
+          {
+            for (auto & k : maxvert2face[c])
+              if (k.v0 == a && k.v1 == b) return k.f;
+            return FaceIndex(FaceIndex::INVALID);
+          };
+        auto sort3 = [](PointIndex & a, PointIndex & b, PointIndex & c)
+          {
+            if (a > b) std::swap (a, b);
+            if (b > c) std::swap (b, c);
+            if (a > b) std::swap (a, b);
+          };
+        auto tetfaces = GetFaces (TET);
+
+        // surface elements whose volume neighbours may have changed: those at the old faces of changed slots
+        Array<SurfaceElementIndex> s2v_todo;
+        for (auto ei : lc.vol)
+          for (int j = 0; j < 4; j++)
+            {
+              FaceIndex fo = faces[ei][j];
+              if (fo.IsValid() && face2surfel[fo].IsValid())
+                s2v_todo.Append (face2surfel[fo]);
+            }
+        Array<FaceIndex> oldsurffaces(lc.surf.Size());
+        for (size_t k = 0; k < lc.surf.Size(); k++)
+          oldsurffaces[k] = surffaces[lc.surf[k]];
+
+        // the changed and new elements, with their faces looked up once (in parallel)
+        Array<ElementIndex> vols;
+        vols.Append (lc.vol);
+        for (auto ei : newvol) vols.Append (ei);
+        Array<SurfaceElementIndex> surfs;
+        surfs.Append (lc.surf);
+        for (auto sei : newsurf) surfs.Append (sei);
+        Array<FaceIndex> volfaces(4*vols.Size()), surffaces_loc(surfs.Size());
+        Array<PointIndices<3>> volkeys(4*vols.Size()), surfkeys(surfs.Size());
+        auto lookup = [&](PointIndex a, PointIndex b, PointIndex c, PointIndices<3> & key, FaceIndex & f)
+          {
+            sort3 (a, b, c);
+            key = PointIndices<3>(a, b, c);
+            f = find_face (a, b, c);
+          };
+        ParallelForRange (vols.Size(), [&](auto r)
+          {
+            for (auto i : r)
+              {
+                auto el = m[vols[i]];
+                for (int j = 0; j < 4; j++)
+                  lookup (el[tetfaces[j][0]], el[tetfaces[j][1]], el[tetfaces[j][2]], volkeys[4*i+j], volfaces[4*i+j]);
+              }
+          });
+        for (size_t i = 0; i < surfs.Size(); i++)
+          lookup (m[surfs[i]][0], m[surfs[i]][1], m[surfs[i]][2], surfkeys[i], surffaces_loc[i]);
+
+        // collect the new faces
+        Array<PointIndices<3>> newfaces;
+        ngcore::ClosedHashTable<PointIndices<3>, int> newht(16 + 4*(vols.Size()+surfs.Size()));
+        auto addnew = [&](PointIndices<3> key)
+          {
+            size_t pos;
+            if (newht.PositionCreate (key, pos))
+              {
+                newht.SetData (pos, key, int(newfaces.Size()));
+                newfaces.Append (key);
+              }
+          };
+        for (size_t i = 0; i < volfaces.Size(); i++)
+          if (!volfaces[i].IsValid()) addnew (volkeys[i]);
+        for (size_t i = 0; i < surffaces_loc.Size(); i++)
+          if (!surffaces_loc[i].IsValid()) addnew (surfkeys[i]);
+
+        struct SortFace { int v0, v1, v2, i; };
+        std::vector<SortFace> sorted(newfaces.Size());
+        for (size_t i = 0; i < newfaces.Size(); i++)
+          sorted[i] = { newfaces[i][0].Nr0(), newfaces[i][1].Nr0(), newfaces[i][2].Nr0(), int(i) };
+        std::sort (sorted.begin(), sorted.end(), [](const SortFace & a, const SortFace & b)
+                   { return a.v0 < b.v0 || (a.v0 == b.v0 && (a.v1 < b.v1 || (a.v1 == b.v1 && a.v2 < b.v2))); });
+        Array<int> rank(newfaces.Size());
+        size_t nfa_old = face2vert.Size();
+        size_t nfa = nfa_old + newfaces.Size();
+        face2vert.SetSize (nfa);
+        face2surfel.SetSize (nfa);
+        for (size_t i = 0; i < sorted.size(); i++)
+          {
+            rank[sorted[i].i] = i;
+            auto & key = newfaces[sorted[i].i];
+            FaceIndex f = FaceIndex::FromNr0(nfa_old+i);
+            face2vert[f] = { key[0], key[1], key[2], PointIndex(PointIndex::INVALID) };
+            face2surfel[f] = SurfaceElementIndex::INVALID;
+            maxvert2face.Add (key[2], FaceKey{ key[0], key[1], f });
+          }
+        auto number = [&](FaceIndex f, PointIndices<3> key)
+          {
+            return f.IsValid() ? f : FaceIndex::FromNr0(nfa_old + rank[newht.Get(key)]);
+          };
+
+        // element face numbers
+        faces.SetSize (ne);
+        surffaces.SetSize (nse);
+        ParallelForRange (vols.Size(), [&](auto r)
+          {
+            for (auto i : r)
+              {
+                auto row = faces[vols[i]];
+                for (size_t k = 0; k < row.Size(); k++)
+                  row[k] = FaceIndex::INVALID;
+                for (int j = 0; j < 4; j++)
+                  row[j] = number (volfaces[4*i+j], volkeys[4*i+j]);
+              }
+          });
+        for (size_t i = 0; i < surfs.Size(); i++)
+          surffaces[surfs[i]] = number (surffaces_loc[i], surfkeys[i]);
+
+        // face2surfel: the last surface element of a face wins, as in the full update
+        for (size_t k = 0; k < lc.surf.Size(); k++)
+          {
+            FaceIndex fo = oldsurffaces[k];
+            if (fo.IsValid() && face2surfel[fo] == lc.surf[k])
+              {
+                face2surfel[fo] = SurfaceElementIndex::INVALID;
+                for (SurfaceElementIndex sj : vert2surfelement[face2vert[fo][0]])
+                  if (surffaces[sj] == fo && (!face2surfel[fo].IsValid() || sj > face2surfel[fo]))
+                    face2surfel[fo] = sj;
+              }
+          }
+        auto setf2s = [&](SurfaceElementIndex sei)
+          {
+            FaceIndex f = surffaces[sei];
+            if (!face2surfel[f].IsValid() || sei > face2surfel[f])
+              face2surfel[f] = sei;
+          };
+        for (auto sei : lc.surf) setf2s (sei);
+        for (auto sei : newsurf) setf2s (sei);
+
+        // surf2volelement of the surface elements next to a changed element
+        surf2volelement.SetSize (nse);
+        for (auto sei : lc.surf) s2v_todo.Append (sei);
+        for (auto sei : newsurf) s2v_todo.Append (sei);
+        auto collect = [&](ElementIndex ei)
+          {
+            for (FaceIndex f : faces[ei])
+              if (f.IsValid() && face2surfel[f].IsValid())
+                s2v_todo.Append (face2surfel[f]);
+          };
+        for (auto ei : lc.vol) collect (ei);
+        for (auto ei : newvol) collect (ei);
+        QuickSort (s2v_todo);
+        size_t nmore_than_two = 0;
+        for (size_t i = 0; i < s2v_todo.Size(); i++)
+          {
+            if (i > 0 && s2v_todo[i] == s2v_todo[i-1]) continue;
+            SurfaceElementIndex sei = s2v_todo[i];
+            FaceIndex f = surffaces[sei];
+            IVec<2,ElementIndex> s2v(ElementIndex::INVALID, ElementIndex::INVALID);
+            int cnt = 0;
+            for (ElementIndex ei : vert2element[face2vert[f][0]])
+              for (FaceIndex fe : faces[ei])
+                if (fe == f)
+                  {
+                    if (cnt < 2) s2v[cnt] = ei;
+                    cnt++;
+                  }
+            if (cnt > 2) nmore_than_two++;
+            if (s2v[1].IsValid() && s2v[1] > s2v[0]) swap (s2v[0], s2v[1]);
+            surf2volelement[sei] = s2v;
+          }
+        if (nmore_than_two > 0)
+          PrintWarning ("Topology: ", nmore_than_two, " surface elements have more than two volume elements, the others are dropped");
+      }
+    return true;
+  }
+
+
   void MeshTopology :: Update ()
   {
     static Timer timer("Topology::Update");
@@ -466,6 +927,20 @@ namespace netgen
     auto ntasks = this->mesh->GetCommunicator().Size();
   
     if (timestamp > mesh->GetTimeStamp()) return;
+
+    if (pending.valid)
+      {
+        bool ok = UpdateLocal();
+        pending = LocalChange();
+        if (ok)
+          {
+            num_local_updates++;
+            timestamp = NextTimeStamp();
+            return;
+          }
+      }
+    num_full_updates++;
+    maxvert_tables_valid = false;
 
     const_cast<Mesh*>(mesh)->ComputeNVertices();
 

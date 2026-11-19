@@ -30,6 +30,16 @@ class AnisotropicClusters
   // only on the topology (and the elements it was built from), so a second
   // Update() with an unchanged topology is a no-op
   int topo_timestamp = -1;
+  // the clusters are built on first use after a topology change (Update() only marks them stale): an adaptive
+  // loop refines many times and rarely asks for clusters, and the build costs O(N)
+  std::atomic<bool> stale{true};
+  std::mutex build_mutex;
+  void Build();
+  void EnsureBuilt() const
+  {
+    if (stale.load(std::memory_order_acquire))
+      const_cast<AnisotropicClusters*>(this)->Build();
+  }
 
 public:
   AnisotropicClusters (const Mesh & amesh);
@@ -38,13 +48,13 @@ public:
   void Update();
 
   int GetVertexRepresentant (int vnr) const
-  { return cluster_reps[vnr-1]; }
+  { EnsureBuilt(); return cluster_reps[vnr-1]; }
   int GetEdgeRepresentant (int ednr) const
-  { return cluster_reps[nv+ednr-1]; }
+  { EnsureBuilt(); return cluster_reps[nv+ednr-1]; }
   int GetFaceRepresentant (int fnr) const
-  { return cluster_reps[nv+ned+fnr-1]; }
+  { EnsureBuilt(); return cluster_reps[nv+ned+fnr-1]; }
   int GetElementRepresentant (int enr) const
-  { return cluster_reps[nv+ned+nfa+enr-1]; }
+  { EnsureBuilt(); return cluster_reps[nv+ned+nfa+enr-1]; }
 };
 } // namespace netgen
 #endif // NETGEN_CLUSTERS_HPP

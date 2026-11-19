@@ -2832,6 +2832,461 @@ namespace netgen
   }
 
 
+  /*
+    Local bisection: the work of one Refinement::Bisect call in O(#changed elements) instead of O(N).
+
+    It does what the sweeps below do (same rounds, same order inside a round: ascending element numbers, so the new
+    points, the children and their slots are the same), but it visits only
+      - the marked tets (one scan of the refinement flags),
+      - the children of the round, and the tets that contain an edge cut since the last check, found through the
+        vertex-to-element table of the (up to date) topology plus a small map of the slots written in this call.
+    Then it writes back only the changed slots and the appended children, and hands the list of changed slots to
+    the topology, which updates itself locally (MeshTopology::UpdateLocal).
+    Pure tet meshes with trig surfaces, no identifications, no hp / p refinement, serial, not the first refinement
+    (that one sets up the marked elements), and at most 10 % of the tets marked (NETGEN_BISECT_LOCAL_MAXFRAC);
+    otherwise it returns false and Bisect does the full sweep. NETGEN_BISECT_FULL=1 always takes the full sweep.
+  */
+  // element slots by vertex, for the slots written in one BisectLocal call: a list per vertex, the heads in an
+  // array over the points (initialised once per call: a memset of np ints)
+  struct BisectSlotMap
+  {
+    Array<int> head, next, slot;
+    BisectSlotMap (size_t np) : head(np) { head = -1; }
+    void Add (PointIndex p, int s)
+    {
+      size_t i = p.Nr0();
+      while (i >= head.Size()) head.Append (-1);
+      next.Append (head[i]);
+      slot.Append (s);
+      head[i] = int(slot.Size())-1;
+    }
+    template <typename FUNC> void Loop (PointIndex p, FUNC f) const
+    {
+      size_t i = p.Nr0();
+      if (i >= head.Size()) return;
+      for (int k = head[i]; k >= 0; k = next[k]) f(slot[k]);
+    }
+  };
+
+  // the common entries of two sorted rows
+  template <typename T, typename FUNC>
+  inline void IntersectSorted (FlatArray<T> a, FlatArray<T> b, FUNC f)
+  {
+    size_t i = 0, j = 0;
+    while (i < a.Size() && j < b.Size())
+      {
+        if (a[i] < b[j]) i++;
+        else if (b[j] < a[i]) j++;
+        else { f(a[i]); i++; j++; }
+      }
+  }
+
+  static bool BisectLocal (Mesh & mesh, const NetgenGeometry & geo, const BisectionOptions & opt,
+                           Array<double, ElementIndex> * quality_loss)
+  {
+    if (mesh.GetDimension() != 3) return false;
+    if (!opt.usemarkedelements || opt.refine_p || opt.refine_hp || opt.refinementfilename || quality_loss)
+      return false;
+    if (mesh.level_nv.Size() < 2) return false;
+    if (mesh.GetCommunicator().Size() > 1) return false;
+    if (mesh.GetIdentifications().GetMaxNr() > 0) return false;
+    if (!mesh.bisectioninfo.mtets) return false;
+    auto & mtets = *mesh.bisectioninfo.mtets;
+    auto & mtris = *mesh.bisectioninfo.mtris;
+    if (mesh.bisectioninfo.mprisms->Size() || mesh.bisectioninfo.mids->Size() || mesh.bisectioninfo.mquads->Size())
+      return false;
+    if (mtets.Size() != mesh.GetNE() || mtris.Size() != mesh.GetNSE()) return false;
+    if (mesh.HasHPInfo<ElementIndex>() || mesh.HasHPInfo<SurfaceElementIndex>() || mesh.HasHPInfo<SegmentIndex>())
+      return false;
+    if (size_t(mesh.GetNV()) != mesh.GetNP()) return false;
+    if (!mesh.GetTopology().LocalUpdatePossible()) return false;
+    if (getenv("NETGEN_BISECT_FULL")) return false;     // A/B switch: the full sweep
+
+    static Timer t("Bisect local"); RegionTimer reg(t);
+    static Timer t_mark("Bisect local: marks");
+    static Timer t_rounds("Bisect local: rounds");
+    static Timer t_hang("Bisect local: hanging");
+    static Timer t_write("Bisect local: write back");
+    static Timer t_topo("Bisect local: topology");
+    PrintMessage (1, "Mesh bisection (local)");
+
+    const MeshTopology & top = mesh.GetTopology();
+    size_t ne_old = mtets.Size(), nse_old = mtris.Size(), nseg_old = mesh.GetNSeg(), np_old = mesh.GetNP();
+
+    // ********** the marked elements
+    t_mark.Start();
+    Array<ElementIndex> work;
+    Array<SurfaceElementIndex> triwork;
+    {
+      std::mutex m;
+      int tetmark = opt.onlyonce ? 1 : 3;
+      ParallelForRange (mtets.Range(), [&] (auto r)
+        {
+          Array<ElementIndex> loc;
+          for (auto ei : r)
+            if (mesh[ei].TestRefinementFlag())
+              {
+                mtets[ei].marked = tetmark;
+                loc.Append (ei);
+              }
+            else
+              mtets[ei].marked = 0;
+          if (loc.Size())
+            {
+              std::lock_guard<std::mutex> guard(m);
+              work.Append (loc);
+            }
+        });
+      QuickSort (work);
+      int trimark = opt.onlyonce ? 1 : 2;
+      for (size_t i = 0; i < mtris.Size(); i++)
+        {
+          auto sei = SurfaceElementIndex::FromNr0(i);
+          if (mesh[sei].TestRefinementFlag())
+            {
+              mtris[i].marked = trimark;
+              triwork.Append (sei);
+            }
+          else
+            mtris[i].marked = 0;
+        }
+    }
+    t_mark.Stop();
+    // a large part of the mesh marked (uniform refinement): the full sweep and the parallel full topology update
+    // are faster. The marks are what the full version sets too, so it can take over from here.
+    double maxfrac = 0.1;
+    if (auto env = getenv("NETGEN_BISECT_LOCAL_MAXFRAC")) maxfrac = atof(env);
+    if (work.Size() > maxfrac * ne_old)
+      return false;
+    PrintMessage (4, "marked elements: ", work.Size()+triwork.Size());
+
+    // ********** bisection rounds
+    // slots written in this call, by vertex (with the topology's vertex table: all elements at a vertex)
+    BisectSlotMap tetmap(np_old), trimap(np_old);
+
+    ClosedHashTable<SortedPointIndices<2>, PointIndex> cutedges(16 + 4*(work.Size()+triwork.Size()));
+    Array<SortedPointIndices<2>> newcut;       // in the order they were cut
+    size_t tet_checked = 0, tri_checked = 0;   // newcut[..checked] already used for hanging tets / tris
+    Array<ElementIndex> touched_vol;           // old slots overwritten
+    Array<SurfaceElementIndex> touched_surf;
+    Array<SegmentIndex> touched_seg;
+    Array<std::array<PointIndex,2>> touched_seg_old;
+    Array<bool> segtouched(nseg_old);
+    segtouched = false;
+
+    auto tet_contains = [&](ElementIndex ei, PointIndex a, PointIndex b)
+      {
+        auto & p = mtets[ei].pnums;
+        bool ha = false, hb = false;
+        for (int j = 0; j < 4; j++) { ha |= p[j] == a; hb |= p[j] == b; }
+        return ha && hb;
+      };
+    auto tri_contains = [&](SurfaceElementIndex sei, PointIndex a, PointIndex b)
+      {
+        auto & p = mtris[sei.Nr0()].pnums;
+        bool ha = false, hb = false;
+        for (int j = 0; j < 3; j++) { ha |= p[j] == a; hb |= p[j] == b; }
+        return ha && hb;
+      };
+
+    int hangingvol, hangingsurf, hangingedge;
+    t_rounds.Start();
+    do
+      {
+        // --- tets
+        Array<ElementIndex> cand;
+        for (ElementIndex ei : work)
+          {
+            MarkedTet oldtet = mtets[ei];
+            SortedPointIndices<2> edge(oldtet.pnums[oldtet.tetedge1], oldtet.pnums[oldtet.tetedge2]);
+            PointIndex newp;
+            if (auto optnewp = cutedges.GetIfUsed(edge))
+              newp = *optnewp;
+            else
+              {
+                newp = mesh.AddPoint (Center (mesh[edge[0]], mesh[edge[1]]));
+                cutedges.Set (edge, newp);
+                newcut.Append (edge);
+              }
+            MarkedTet newtet1, newtet2;
+            BTBisectTet (oldtet, newp, newtet1, newtet2);
+            if (size_t(ei.Nr0()) < ne_old) touched_vol.Append (ei);
+            mtets[ei] = newtet1;
+            ElementIndex ci = mtets.Range().Next();
+            mtets.Append (newtet2);
+            mesh.mlparentelement.Append (ei);
+            for (int j = 0; j < 4; j++)
+              {
+                tetmap.Add (newtet1.pnums[j], ei.Nr0());
+                tetmap.Add (newtet2.pnums[j], ci.Nr0());
+              }
+            cand.Append (ei);
+            cand.Append (ci);
+          }
+
+        // hanging tets: the children, and the tets at the edges cut since the last check
+        t_hang.Start();
+        // (looked up at the newer end of the edge: the older one is often a coarse vertex with many elements)
+        for ( ; tet_checked < newcut.Size(); tet_checked++)
+          {
+            PointIndex a = newcut[tet_checked][1], b = newcut[tet_checked][0];
+            // unchanged elements at the edge: in both (sorted) rows of the old table; a slot rewritten since is
+            // checked again below, which costs nothing wrong
+            if (size_t(a.Nr0()) < np_old)
+              IntersectSorted (top.GetVertexElements(a), top.GetVertexElements(b),
+                               [&](ElementIndex ei) { cand.Append (ei); });
+            tetmap.Loop (a, [&](int s)
+              {
+                ElementIndex ei = ElementIndex::FromNr0(s);
+                if (tet_contains (ei, a, b)) cand.Append (ei);
+              });
+          }
+        QuickSort (cand);
+        work.SetSize0();
+        for (size_t i = 0; i < cand.Size(); i++)
+          {
+            if (i > 0 && cand[i] == cand[i-1]) continue;
+            ElementIndex ei = cand[i];
+            MarkedTet & tet = mtets[ei];
+            if (!tet.marked)
+              for (int j = 0; j < 3 && !tet.marked; j++)
+                for (int k = j+1; k < 4; k++)
+                  if (cutedges.Used (SortedPointIndices<2>(tet.pnums[j], tet.pnums[k])))
+                    {
+                      tet.marked = 1;
+                      break;
+                    }
+            if (tet.marked) work.Append (ei);
+          }
+        hangingvol = work.Size() > 0;
+        t_hang.Stop();
+
+        // --- trigs
+        Array<SurfaceElementIndex> tcand;
+        for (SurfaceElementIndex sei : triwork)
+          {
+            size_t i = sei.Nr0();
+            MarkedTri newtri1, newtri2;
+            PointIndex newp;
+            MarkedTri oldtri = mtris[i];
+            PointIndex oldpi1 = oldtri.pnums[(oldtri.markededge+1)%3];
+            PointIndex oldpi2 = oldtri.pnums[(oldtri.markededge+2)%3];
+            SortedPointIndices<2> edge(oldpi1, oldpi2);
+
+            int si = mesh.GetFaceDescriptor (oldtri.surfid).SurfNr();
+            PointGeomInfo npgi;
+            PointGeomInfo gi1 = oldtri.pgeominfo[(oldtri.markededge+1)%3];
+            PointGeomInfo gi2 = oldtri.pgeominfo[(oldtri.markededge+2)%3];
+
+            if (cutedges.Used (edge))
+              {
+                newp = cutedges.Get(edge);
+                npgi.u = 0.5*(gi1.u + gi2.u);
+                npgi.v = 0.5*(gi1.v + gi2.v);
+                geo.ProjectPointGI (si, mesh[newp], npgi);
+              }
+            else
+              {
+                Point<3> npt = Center (mesh.Point (edge[0]), mesh.Point (edge[1]));
+                newp = mesh.AddPoint (npt);
+                cutedges.Set (edge, newp);
+                newcut.Append (edge);
+                geo.PointBetween (mesh.Point (oldpi1), mesh.Point (oldpi2),
+                                  0.5, si, gi1, gi2, mesh.Point (newp), npgi);
+              }
+
+            BTBisectTri (oldtri, newp, npgi, newtri1, newtri2);
+            if (i < nse_old) touched_surf.Append (sei);
+            mtris[i] = newtri1;
+            SurfaceElementIndex ci = SurfaceElementIndex::FromNr0(mtris.Size());
+            mtris.Append (newtri2);
+            mesh.mlparentsurfaceelement.Append (sei);
+            for (int j = 0; j < 3; j++)
+              {
+                trimap.Add (newtri1.pnums[j], sei.Nr0());
+                trimap.Add (newtri2.pnums[j], ci.Nr0());
+              }
+            tcand.Append (sei);
+            tcand.Append (ci);
+          }
+
+        t_hang.Start();
+        for ( ; tri_checked < newcut.Size(); tri_checked++)
+          {
+            PointIndex a = newcut[tri_checked][1], b = newcut[tri_checked][0];
+            if (size_t(a.Nr0()) < np_old)
+              IntersectSorted (top.GetVertexSurfaceElements(a), top.GetVertexSurfaceElements(b),
+                               [&](SurfaceElementIndex sei) { tcand.Append (sei); });
+            trimap.Loop (a, [&](int s)
+              {
+                SurfaceElementIndex sei = SurfaceElementIndex::FromNr0(s);
+                if (tri_contains (sei, a, b)) tcand.Append (sei);
+              });
+          }
+        QuickSort (tcand);
+        triwork.SetSize0();
+        for (size_t i = 0; i < tcand.Size(); i++)
+          {
+            if (i > 0 && tcand[i] == tcand[i-1]) continue;
+            SurfaceElementIndex sei = tcand[i];
+            MarkedTri & tri = mtris[sei.Nr0()];
+            if (!tri.marked)
+              for (int j = 0; j < 2 && !tri.marked; j++)
+                for (int k = j+1; k < 3; k++)
+                  if (cutedges.Used (SortedPointIndices<2>(tri.pnums[j], tri.pnums[k])))
+                    {
+                      tri.marked = 1;
+                      break;
+                    }
+            if (tri.marked) triwork.Append (sei);
+          }
+        hangingsurf = triwork.Size() > 0;
+        t_hang.Stop();
+
+        // --- segments: a sweep, as in the full version (there are few)
+        hangingedge = 0;
+        int nseg = mesh.GetNSeg ();
+        for (SegmentIndex i : T_Range<SegmentIndex>(nseg))
+          {
+            Segment & seg = mesh[i];
+            PointIndices<2> edge(seg[0], seg[1]);
+            edge.Sort();
+            if (cutedges.Used (edge))
+              {
+                hangingedge = 1;
+                if (size_t(i.Nr0()) < nseg_old && !segtouched[i.Nr0()])
+                  {
+                    segtouched[i.Nr0()] = true;
+                    touched_seg.Append (i);
+                    touched_seg_old.Append ({ seg[0], seg[1] });
+                  }
+                Segment nseg1 = seg;
+                Segment nseg2 = seg;
+                PointIndex newpi = cutedges.Get(edge);
+                nseg1[1] = newpi;
+                nseg2[0] = newpi;
+                EdgePointGeomInfo newepgi;
+                geo.PointBetweenEdge(mesh.Point (seg[0]), mesh.Point (seg[1]),
+                                     0.5,
+                                     mesh.GetEdgeDescriptor(seg.GetIndex()).SurfNr(0),
+                                     mesh.GetEdgeDescriptor(seg.GetIndex()).SurfNr(1),
+                                     seg.EPGeomInfo(0), seg.EPGeomInfo(1),
+                                     mesh.Point (newpi), newepgi, mesh.GetEdgeDescriptor(seg.GetIndex()).EdgeNr());
+                nseg1.EPGeomInfo(1) = newepgi;
+                nseg2.EPGeomInfo(0) = newepgi;
+                mesh[i] = nseg1;
+                mesh.AddSegment (nseg2);
+              }
+          }
+      }
+    while (hangingvol || hangingsurf || hangingedge);
+    t_rounds.Stop();
+
+    PrintMessage (4, mtets.Size(), " tets");
+    PrintMessage (4, mtris.Size(), " trigs");
+    PrintMessage (4, mesh.GetNP(), " points");
+
+    // ********** write back the changed slots and the children
+    t_write.Start();
+    MeshTopology::LocalChange lc;
+    lc.ne_old = ne_old; lc.nse_old = nse_old; lc.nseg_old = nseg_old; lc.np_old = np_old;
+
+    QuickSort (touched_vol);
+    for (size_t i = 0; i < touched_vol.Size(); i++)
+      if (i == 0 || touched_vol[i] != touched_vol[i-1])
+        {
+          ElementIndex ei = touched_vol[i];
+          lc.vol.Append (ei);
+          lc.vol_old.Append ({ mesh[ei][0], mesh[ei][1], mesh[ei][2], mesh[ei][3] });
+        }
+    QuickSort (touched_surf);
+    for (size_t i = 0; i < touched_surf.Size(); i++)
+      if (i == 0 || touched_surf[i] != touched_surf[i-1])
+        {
+          SurfaceElementIndex sei = touched_surf[i];
+          lc.surf.Append (sei);
+          lc.surf_old.Append ({ mesh[sei][0], mesh[sei][1], mesh[sei][2] });
+        }
+    {
+      Array<int> order(touched_seg.Size());
+      for (size_t i = 0; i < order.Size(); i++) order[i] = i;
+      QuickSort (order, [&](int a, int b) { return touched_seg[a] < touched_seg[b]; });
+      for (int i : order)
+        {
+          lc.seg.Append (touched_seg[i]);
+          lc.seg_old.Append (touched_seg_old[i]);
+        }
+    }
+
+    auto write_tet = [&](ElementIndex ei)
+      {
+        Element el(TET);
+        auto & tet = mtets[ei];
+        el.SetIndex (tet.matindex);
+        for (int j = 0; j < 4; j++)
+          el[j] = tet.pnums[j];
+        el.NewestVertex() = tet.newest_vertex;
+        mesh.SetVolumeElement (ei, el);
+      };
+    mesh.VolumeElements().SetSize (mtets.Size());
+    for (auto ei : lc.vol) write_tet (ei);
+    ngcore::ParallelForRange (T_Range<ElementIndex>(ElementIndex::FromNr0(ne_old), mtets.Range().Next()),
+                              [&](auto myrange) { for (auto ei : myrange) write_tet (ei); });
+
+    auto write_trig = [&](SurfaceElementIndex sei)
+      {
+        Element2d el(TRIG);
+        auto & trig = mtris[sei.Nr0()];
+        el.SetIndex (trig.surfid);
+        for (int j = 0; j < 3; j++)
+          {
+            el[j] = trig.pnums[j];
+            el.GeomInfoPi(j+1) = trig.pgeominfo[j];
+          }
+        el.NewestVertex() = trig.newest_vertex;
+        mesh.SetSurfaceElement (sei, el);
+
+        // bisected points on edges might have uv off the edge, recompute uv (as the full version does for all)
+        auto el2 = mesh[sei];
+        auto surfnr = mesh.GetFaceDescriptor(el2.GetIndex()).SurfNr();
+        if (surfnr < 1 || surfnr > geo.GetNFaces()) return;
+        auto & face = geo.GetFace(surfnr-1);
+        double tol = 1e-8 * face.GetBoundingBox().Diam();
+        for (int j = 0; j < el2.GetNP(); j++)
+          if (Dist (face.GetPoint (el2.GeomInfo()[j]), mesh[el2[j]]) > tol)
+            face.UpdateGeomInfo (mesh[el2[j]], el2.GeomInfo()[j]);
+      };
+    bool surf_changed = lc.surf.Size() || mtris.Size() > nse_old;
+    mesh.SurfaceElements().SetSize (mtris.Size());
+    for (auto sei : lc.surf) write_trig (sei);
+    for (size_t i = nse_old; i < mtris.Size(); i++) write_trig (SurfaceElementIndex::FromNr0(i));
+    if (surf_changed)
+      {
+        mesh.RebuildSurfaceElementLists();
+        mesh.PreviewResync();
+      }
+
+    // multilevel hierarchy
+    size_t np = mesh.GetNP();
+    mesh.mlbetweennodes.SetSize (np);
+    for (auto edge : newcut)
+      mesh.mlbetweennodes[cutedges.Get(edge)] = edge;
+    mesh.level_nv.Append (np);
+    mesh.SetNextTimeStamp();      // (the number of vertices is recomputed by UpdateTopology below)
+    t_write.Stop();
+
+    // ********** topology
+    t_topo.Start();
+    mesh.GetTopology().SetLocalChange (std::move(lc));
+    mesh.UpdateTopology();
+    mesh.CalcSurfacesOfNode();
+    t_topo.Stop();
+
+    PrintMessage (1, "Bisection done");
+    return true;
+  }
+
+
   void Refinement :: Bisect (Mesh & mesh,
                              BisectionOptions & opt,
                              Array<double, ElementIndex> * quality_loss) const
@@ -2841,6 +3296,9 @@ namespace netgen
         Bisect1D (mesh, geo);
         return;
       }
+
+    if (BisectLocal (mesh, geo, opt, quality_loss))
+      return;
 
     PrintMessage(1,"Mesh bisection");
     PushStatus("Mesh bisection");
