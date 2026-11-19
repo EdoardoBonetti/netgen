@@ -2920,6 +2920,8 @@ namespace netgen
     {
       std::mutex m;
       int tetmark = opt.onlyonce ? 1 : 3;
+      // only the flagged tets are written: every bisection call ends with no tet marked, so the others are 0
+      // already (writing them all costs a pass over the whole mtets array)
       ParallelForRange (mtets.Range(), [&] (auto r)
         {
           Array<ElementIndex> loc;
@@ -2929,8 +2931,6 @@ namespace netgen
                 mtets[ei].marked = tetmark;
                 loc.Append (ei);
               }
-            else
-              mtets[ei].marked = 0;
           if (loc.Size())
             {
               std::lock_guard<std::mutex> guard(m);
@@ -2947,8 +2947,6 @@ namespace netgen
               mtris[i].marked = trimark;
               triwork.Append (sei);
             }
-          else
-            mtris[i].marked = 0;
         }
     }
     t_mark.Stop();
