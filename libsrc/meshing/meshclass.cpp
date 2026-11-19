@@ -7733,7 +7733,10 @@ namespace netgen
   void Mesh :: UpdateTopology ()
   {
     static Timer t("Update Topology"); RegionTimer reg(t);
-    ComputeNVertices();
+    // O(N): only when the topology is out of date (elements changed since its last update); a second call after a
+    // refinement (Ngx_Mesh::Refine calls it again) finds nothing to do
+    if (topology.NeedsUpdate())
+      ComputeNVertices();
     topology.Update();
     static Timer t_call_update_clusters("call update clusters"); t_call_update_clusters.Start();
     clusters->Update();

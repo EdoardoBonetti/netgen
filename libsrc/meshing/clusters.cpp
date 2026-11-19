@@ -16,8 +16,18 @@ namespace netgen
     ;
   }
   
-  void AnisotropicClusters ::  Update()
+  void AnisotropicClusters :: Update()
   {
+    const MeshTopology & top = mesh.GetTopology();
+    if (!top.HasEdges() || !top.HasFaces()) return;
+    if (top.GetTimeStamp() == topo_timestamp) return;
+    stale.store (true, std::memory_order_release);
+  }
+
+  void AnisotropicClusters :: Build()
+  {
+    std::lock_guard<std::mutex> guard(build_mutex);
+    if (!stale.load(std::memory_order_acquire)) return;
     static Timer timer("clusters");
     // static Timer timer1("clusters1");
     // static Timer timer2("clusters2");
@@ -33,8 +43,7 @@ namespace netgen
     bool hasedges = top.HasEdges();
     bool hasfaces = top.HasFaces();
 
-    if (!hasedges || !hasfaces) return;
-    if (top.GetTimeStamp() == topo_timestamp) return;
+    if (!hasedges || !hasfaces) { stale.store (false, std::memory_order_release); return; }
     topo_timestamp = top.GetTimeStamp();
 
     if (id == 0)
@@ -357,6 +366,7 @@ namespace netgen
           }
       }
     while (changed);
+    stale.store (false, std::memory_order_release);
     // NgProfiler::StopTimer(timer3);
     /*
       (*testout) << "cluster reps:" << endl;
