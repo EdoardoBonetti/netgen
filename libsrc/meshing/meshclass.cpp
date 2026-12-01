@@ -360,6 +360,16 @@ namespace netgen
 
     numvertices = mesh2.numvertices;
 
+    ident = make_unique<Identifications> (*this);
+    const auto & ident2 = *mesh2.ident;
+    for (auto [pair, nr] : ident2.GetPairs())
+      ident->Add (pair[0], pair[1], nr);
+    for (int nr = 1; nr <= ident2.GetMaxNr(); nr++)
+      {
+        ident->SetName (nr, ident2.GetName(nr));
+        ident->SetType (nr, ident2.GetType(nr));
+      }
+
     return *this;
   }
 
@@ -2097,7 +2107,11 @@ namespace netgen
     archive & surfelements;
     archive & volelements;
     archive & segments;
-    archive & pointelements;
+    if (archive.GetVersion("netgen") >= "v6.2.2404-23")
+      {
+        archive.NeedsVersion("netgen", "v6.2.2404-23");
+        archive & pointelements;
+      }
     archive & Regions<2>();
     Array<optional<string>> bcnames2d_compat;
     if (archive.GetVersion("netgen") >= names_in_descriptors_version)
@@ -2112,7 +2126,15 @@ namespace netgen
                      " uses the old layout of region names. It is converted now, but loading it might not be",
                      " supported by future versions. Save it again to update the file.");
         auto [mats, bcnames, cd2names, cd3names] = ReadRegionNamesCompat(archive);
-        SetDomainNames(std::move(mats));
+        if (dimension == 2)
+          // old 2D meshes: the material goes by bc number, the descriptor carries a boundary name
+          for (auto & fd : Regions<2>())
+            {
+              int nr = fd.BCProperty();
+              fd.SetBCName((nr >= 1 && nr <= mats.Size() && mats[nr-1]) ? *mats[nr-1] : defaultmat);
+            }
+        else
+          SetDomainNames(std::move(mats));
         if (dimension == 1)
           SetRegionNames<0>(bcnames);   // bc names of 1D meshes are the vertex names
         if (dimension == 2)
@@ -2140,9 +2162,9 @@ namespace netgen
     archive.Shallow(geometry);
     archive & *curvedelems;
 
-    if(archive.GetVersion("netgen") >= "v6.2.2603-26")
+    if(archive.GetVersion("netgen") >= "v6.2.2604-1")
       {
-        archive.NeedsVersion("netgen", "v6.2.2603-26");
+        archive.NeedsVersion("netgen", "v6.2.2604-1");
         archive & Regions<1>();
       }
 

@@ -614,7 +614,7 @@ namespace netgen
   {
     if (n < 2) return;
     int ii = 0;
-    Tx bub = (1-x*x)*(1-y*y);
+    Tx bub = (sx*sx-x*x)*(sy*sy-y*y);  // vanishes where sx or sy does
     jacpol22.EvaluateScaledLambda
       (n-2, x, sx, [&](int ix, Tx valx) {
         jacpol22.EvaluateScaledLambda (n-2, y, sy, [&](int iy, Ty valy) {
@@ -1645,50 +1645,7 @@ namespace netgen
             }
       }
 
-    // compress edge and face tables
-    int newbase = 0;
-    for (auto i : edgeorder.Range())
-      {
-        bool curved = 0;
-        int oldbase = edgecoeffsindex[i];
-        int nd = edgecoeffsindex[i+1] - edgecoeffsindex[i];
-
-        for (int j = 0; j < nd; j++)
-          if (edgecoeffs[oldbase+j].Length() > 1e-12)
-            curved = 1;
-        if (rational) curved = 1;
-
-        if (curved && newbase != oldbase)
-          for (int j = 0; j < nd; j++)
-            edgecoeffs[newbase+j] = edgecoeffs[oldbase+j];
-
-        edgecoeffsindex[i] = newbase;
-        if (!curved) edgeorder[i] = 1;
-        if (curved) newbase += nd;
-      }
-    edgecoeffsindex.Last() = newbase;
-
-
-    newbase = 0;
-    for (auto i : faceorder.Range())
-      {
-        bool curved = 0;
-        int oldbase = facecoeffsindex[i];
-        int nd = facecoeffsindex[i+1] - facecoeffsindex[i];
-
-        for (int j = 0; j < nd; j++)
-          if (facecoeffs[oldbase+j].Length() > 1e-12)
-            curved = 1;
-
-        if (curved && newbase != oldbase)
-          for (int j = 0; j < nd; j++)
-            facecoeffs[newbase+j] = facecoeffs[oldbase+j];
-
-        facecoeffsindex[i] = newbase;
-        if (!curved) faceorder[i] = 1;
-        if (curved) newbase += nd;
-      }
-    facecoeffsindex.Last() = newbase;
+    CompressCoefficients();
     
     if (working)
       ishighorder = (order > 1);
@@ -2929,6 +2886,135 @@ namespace netgen
   }
 
 
+  void CurvedElements :: CompressCoefficients ()
+  {
+    int newbase = 0;
+    for (auto i : edgeorder.Range())
+      {
+        bool curved = 0;
+        int oldbase = edgecoeffsindex[i];
+        int nd = edgecoeffsindex[i+1] - edgecoeffsindex[i];
+
+        for (int j = 0; j < nd; j++)
+          if (edgecoeffs[oldbase+j].Length() > 1e-12)
+            curved = 1;
+        if (rational) curved = 1;
+
+        if (curved && newbase != oldbase)
+          for (int j = 0; j < nd; j++)
+            edgecoeffs[newbase+j] = edgecoeffs[oldbase+j];
+
+        edgecoeffsindex[i] = newbase;
+        if (!curved) edgeorder[i] = 1;
+        if (curved) newbase += nd;
+      }
+    edgecoeffsindex.Last() = newbase;
+
+
+    newbase = 0;
+    for (auto i : faceorder.Range())
+      {
+        bool curved = 0;
+        int oldbase = facecoeffsindex[i];
+        int nd = facecoeffsindex[i+1] - facecoeffsindex[i];
+
+        for (int j = 0; j < nd; j++)
+          if (facecoeffs[oldbase+j].Length() > 1e-12)
+            curved = 1;
+
+        if (curved && newbase != oldbase)
+          for (int j = 0; j < nd; j++)
+            facecoeffs[newbase+j] = facecoeffs[oldbase+j];
+
+        facecoeffsindex[i] = newbase;
+        if (!curved) faceorder[i] = 1;
+        if (curved) newbase += nd;
+      }
+    facecoeffsindex.Last() = newbase;
+  }
+
+
+  void CurvedElements :: RaiseOrder (FlatArray<EdgeIndex> edges, FlatArray<FaceIndex> faces)
+  {
+    if (order <= 1) return;
+    const MeshTopology & top = mesh.GetTopology();
+
+    {
+      Array<int, EdgeIndex> neworder(edgeorder);
+      for (auto e : edges) neworder[e] = max2 (neworder[e], order);
+
+      Array<int, EdgeIndex> newindex(edgeorder.Size()+1);
+      int nd = 0;
+      for (auto e : edgeorder.Range())
+        { newindex[e] = nd; nd += max2 (0, neworder[e]-1); }
+      newindex.Last() = nd;
+
+      Array<Vec<3>> newcoeffs(nd);
+      newcoeffs = Vec<3> (0,0,0);
+      for (auto e : edgeorder.Range())
+        for (int j = 0; j < edgecoeffsindex[e+1]-edgecoeffsindex[e]; j++)
+          newcoeffs[newindex[e]+j] = edgecoeffs[edgecoeffsindex[e]+j];
+
+      edgeorder = std::move(neworder);
+      edgecoeffsindex = std::move(newindex);
+      edgecoeffs = std::move(newcoeffs);
+    }
+
+    {
+      Array<int, FaceIndex> neworder(faceorder);
+      for (auto f : faces) neworder[f] = max2 (neworder[f], order);
+
+      Array<int, FaceIndex> newindex(faceorder.Size()+1);
+      int nd = 0;
+      for (auto f : faceorder.Range())
+        {
+          newindex[f] = nd;
+          if (top.GetFaceType0(f) == TRIG)
+            nd += max2 (0, (neworder[f]-1)*(neworder[f]-2)/2);
+          else
+            nd += max2 (0, sqr(neworder[f]-1));
+        }
+      newindex.Last() = nd;
+
+      Array<Vec<3>> newcoeffs(nd);
+      newcoeffs = Vec<3> (0,0,0);
+      for (auto f : faceorder.Range())
+        for (int j = 0; j < facecoeffsindex[f+1]-facecoeffsindex[f]; j++)
+          newcoeffs[newindex[f]+j] = facecoeffs[facecoeffsindex[f]+j];
+
+      faceorder = std::move(neworder);
+      facecoeffsindex = std::move(newindex);
+      facecoeffs = std::move(newcoeffs);
+    }
+
+    ishighorder = true;
+  }
+
+
+  void CurvedElements :: SetupElementInfo (ElementIndex elnr, ElementInfo & info) const
+  {
+    auto el = mesh[elnr];
+    const MeshTopology & top = mesh.GetTopology();
+    info.elnr = elnr;
+    info.order = order;
+    info.ndof = info.nv = MeshTopology::GetNPoints (el.GetType());
+    info.SetEdges (top.GetEdges(elnr));
+    info.SetFaces (top.GetFaces(elnr));
+    if (order > 1)
+      {
+        for (auto e : info.GetEdges())
+          info.ndof += edgecoeffsindex[e+1] - edgecoeffsindex[e];
+        for (auto f : info.GetFaces())
+          info.ndof += facecoeffsindex[f+1] - facecoeffsindex[f];
+      }
+  }
+
+  template void CurvedElements ::
+  CalcElementShapes<double> (ElementInfo & info, Point<3,double> xi, TFlatVector<double> shapes) const;
+  template void CurvedElements ::
+  CalcElementDShapes<double> (ElementInfo & info, const Point<3,double> xi, MatrixFixWidth<3,double> & dshapes) const;
+
+
   bool CurvedElements :: IsElementHighOrder (ElementIndex elnr) const
   {
     if (mesh.coarsemesh)
@@ -3283,7 +3369,7 @@ namespace netgen
               if(el[fav[0]] > el[fav[1]]) swap(fav[0],fav[1]);  
 
               CalcTrigShape (forder, 
-                             lami[fav[2]]-lami[fav[1]], lami[fav[0]],
+                             lami[fav[1]]-lami[fav[0]], lami[fav[2]],
                              &shapes(ii));
               
               int ndf = (forder+1)*(forder+2)/2 - 3 - 3*(forder-1);
@@ -3859,7 +3945,7 @@ namespace netgen
                     {
                       dshapes(ii+j,0) = dbubxydx * hshapes[j];
                       dshapes(ii+j,1) = dbubxydy * hshapes[j];
-                      dshapes(ii+j,2) = bubxy * hdshapes[j];                      
+                      dshapes(ii+j,2) = bubxy * hdshapes[j] * (dlamiz[vi1]-dlamiz[vi2]);                      
                     }
 
 
@@ -3889,16 +3975,16 @@ namespace netgen
               TFlatVector<T> shapei(ndf, &shapei_mem[0]);
 
               CalcTrigShapeDxDy (forder, 
-                                 lami[fav[2]]-lami[fav[1]], lami[fav[0]],
+                                 lami[fav[1]]-lami[fav[0]], lami[fav[2]],
                                  &dshapei(0,0));
-              CalcTrigShape (forder, lami[fav[2]]-lami[fav[1]], lami[fav[0]],
+              CalcTrigShape (forder, lami[fav[1]]-lami[fav[0]], lami[fav[2]],
                              &shapei(0));
               
               Mat<2,2,T> trans;
               for (int j = 0; j < 2; j++)
                 {
-                  trans(0,j) = dlami[fav[2]][j]-dlami[fav[1]][j];
-                  trans(1,j) = dlami[fav[0]][j];
+                  trans(0,j) = dlami[fav[1]][j]-dlami[fav[0]][j];
+                  trans(1,j) = dlami[fav[2]][j];
                 }
                   
               for (int j = 0; j < ndf; j++)
@@ -4608,7 +4694,7 @@ namespace netgen
 
               auto lamf = lamiz[fav[0]];
               CalcScaledTrigShapeLambda (forder, 
-                                         lami[fav[2]]-lami[fav[1]], lami[fav[0]], TAD(1.0),
+                                         lami[fav[1]]-lami[fav[0]], lami[fav[2]], TAD(1.0),
                                          [&](int j, TAD shape)
                                          {
                                            Vec<3> coef = facecoeffs[first+j];            

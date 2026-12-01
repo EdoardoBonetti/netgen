@@ -182,3 +182,52 @@ def _test_with_inner_corner(outside, capfd):
     assert not "elements are not matching" in capture.out
     assert ngs.Integrate(1, mesh.Materials("core")) == pytest.approx(0.0212 if outside else 0.02)
     assert ngs.Integrate(1, mesh.Materials("oil")) == pytest.approx(0.9868 if outside else 0.988)
+
+@pytest.mark.parametrize("new_material,expected", [("bl", ["bl"]),
+                                                   ({"out.*": "bl_map"}, ["bl_map"]),
+                                                   ({"nomatch": "x"}, ["layer_air"])])
+def test_2d_layer_material_name(new_material, expected):
+    occ = pytest.importorskip("netgen.occ")
+    outer = occ.Circle((0,0), 1).Face()
+    outer.edges.name = "outer"
+    outer.faces.name = "air"
+    inner = occ.MoveTo(-0.3,-0.3).Rectangle(0.6,0.6).Face()
+    inner.edges.name = "inner"
+    inner.faces.name = "core"
+    geo = occ.OCCGeometry(occ.Glue([outer-inner, inner]), dim=2)
+    mesh = geo.GenerateMesh(maxh=0.3, boundary_layers=[BoundaryLayerParameters("outer", [0.05, 0.05], new_material, domain="air")])
+    used = sorted({el.index for el in mesh.Elements2D()})
+    assert [mesh.GetMaterial(i) for i in used] == ["air", "core"] + expected
+
+def _circle_square_geom2d():
+    from netgen.geom2d import SplineGeometry
+    geo = SplineGeometry()
+    geo.AddCircle((0,0), 1, leftdomain=1, rightdomain=0, bc="outer")
+    geo.AddRectangle((-0.3,-0.3), (0.3,0.3), leftdomain=2, rightdomain=1, bc="inner")
+    geo.SetMaterial(1, "air")
+    geo.SetMaterial(2, "core")
+    return geo
+
+def test_2d_layer_geom2d_selects_by_name():
+    def layer_els(boundary):
+        mesh = _circle_square_geom2d().GenerateMesh(maxh=0.3, boundary_layers=[BoundaryLayerParameters(boundary, [0.05, 0.05], "bl", domain="air")])
+        layer = [i for i in range(1, mesh.GetNFaceDescriptors()+1) if mesh.GetMaterial(i) == "bl"]
+        assert len(layer) == 1
+        return sum(el.index == layer[0] for el in mesh.Elements2D())
+    n_outer, n_inner, n_both = layer_els("outer"), layer_els("inner"), layer_els("outer|inner")
+    assert 0 < n_inner < n_outer < n_both
+    with pytest.raises(Exception, match="no boundary matches"):
+        layer_els("nothing")
+
+def test_2d_layer_edges_on_no_geometry_edge():
+    occ = pytest.importorskip("netgen.occ")
+    rect = occ.MoveTo(0,0).Rectangle(2,1).Face()
+    rect.faces.name = "dom"
+    rect.edges.Min(occ.Y).name = "bottom"
+    geo = occ.OCCGeometry(rect, dim=2)
+    mesh = geo.GenerateMesh(maxh=0.25, boundary_layers=[BoundaryLayerParameters("bottom", [0.05], "bl", domain="dom")])
+    eds = {mesh.EdgeDescriptor(s.index).name: mesh.EdgeDescriptor(s.index).edgenr for s in mesh.Elements1D()}
+    assert eds["moved_bottom"] == -1
+    assert eds["bottom"] > 0
+    with pytest.raises(Exception, match="no mesh boundary"):
+        geo.GenerateMesh(maxh=0.25, boundary_layers=[BoundaryLayerParameters(99, [0.05], "bl", domain="dom")])
